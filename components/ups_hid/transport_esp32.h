@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include <memory>
 #include <mutex>
 #include <set>
 #include <atomic>
@@ -33,6 +34,7 @@ public:
     bool is_connected() const override;
     uint16_t get_vendor_id() const override;
     uint16_t get_product_id() const override;
+    UsbStringDescriptorIndices get_string_descriptor_indices() const override;
     
     esp_err_t hid_get_report(uint8_t report_type, uint8_t report_id, 
                            uint8_t* data, size_t* data_len, 
@@ -58,6 +60,7 @@ private:
         uint8_t ep_out{0};
         uint16_t vendor_id{0};
         uint16_t product_id{0};
+        UsbStringDescriptorIndices string_indices{};
         uint16_t max_packet_size_in{0};
         uint16_t max_packet_size_out{0};
         usb_speed_t speed{USB_SPEED_LOW};
@@ -67,6 +70,9 @@ private:
     mutable std::mutex device_mutex_;
     std::atomic<bool> connected_{false};
     std::atomic<bool> initialized_{false};
+    std::mutex control_transfer_mutex_;
+    std::shared_ptr<std::atomic<UsbControlTransferState>> control_transfer_state_{
+    std::make_shared<std::atomic<UsbControlTransferState>>(UsbControlTransferState::IDLE)};
     
     // USB Host Library management
     TaskHandle_t usb_lib_task_handle_{nullptr};
@@ -92,10 +98,9 @@ private:
     esp_err_t find_endpoints();
     
     void set_last_error(const std::string& error);
-    esp_err_t submit_control_transfer(uint8_t bmRequestType, uint8_t bRequest,
-                                    uint16_t wValue, uint16_t wIndex,
-                                    uint8_t* data, size_t data_len,
-                                    uint32_t timeout_ms);
+    esp_err_t submit_control_transfer(usb_transfer_t *transfer, uint32_t timeout_ms,
+                                      uint8_t *response, size_t *response_len,
+                                      std::unique_lock<std::mutex> &device_lock);
 };
 
 } // namespace ups_hid
