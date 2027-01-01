@@ -1,4 +1,6 @@
 #include "control_number.h"
+
+#ifdef USE_NUMBER
 #include "esphome/core/log.h"
 
 namespace esphome {
@@ -8,7 +10,7 @@ static const char *const TAG_NUMBER = "ups_hid.number";
 
 void UpsDelayNumber::setup() {
   ESP_LOGD(TAG_NUMBER, "Setting up UPS delay number '%s' for %s", 
-           this->get_name().c_str(), this->delay_type_to_string());
+           LOG_STR_ARG(this->get_log_name()), this->delay_type_to_string());
 }
 
 void UpsDelayNumber::dump_config() {
@@ -40,19 +42,19 @@ void UpsDelayNumber::control(float value) {
   
   if (success) {
     // Update displayed value if write succeeded
-    this->publish_state(value);
+    this->update_value(value);
     ESP_LOGI(TAG_NUMBER, "%s delay set successfully to %.0f seconds", 
              this->delay_type_to_string(), value);
   } else {
     ESP_LOGW(TAG_NUMBER, "Failed to set %s delay", this->delay_type_to_string());
-    // Optionally refresh from device to show actual value
     this->parent_->request_delay_refresh();
   }
 }
 
 void UpsDelayNumber::update_value(float value) {
-  if (!std::isnan(value) && this->state != value) {
+  if (!std::isnan(value) && (!this->has_published_value_ || this->state != value)) {
     this->publish_state(value);
+    this->has_published_value_ = true;
   }
 }
 
@@ -71,3 +73,5 @@ const char *UpsDelayNumber::delay_type_to_string() const {
 
 }  // namespace ups_hid
 }  // namespace esphome
+
+#endif
