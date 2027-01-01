@@ -206,10 +206,10 @@ bool CyberPowerProtocol::read_data(UpsData &data) {
   if (success) {
     ESP_LOGD(CP_TAG, "CyberPower HID data read successful, now reading device info...");
     
-    // Read manufacturer from USB Manufacturer string descriptor (index 3)
-    // NUT shows: UPS.PowerSummary.iManufacturer, Value: 3 → Manufacturer: "CPS"
+    const auto string_indices = parent_->get_string_descriptor_indices();
+    
     std::string manufacturer_string;
-    esp_err_t mfr_ret = parent_->usb_get_string_descriptor(3, manufacturer_string);
+    esp_err_t mfr_ret = parent_->usb_get_string_descriptor(string_indices.manufacturer, manufacturer_string);
     
     if (mfr_ret == ESP_OK && !manufacturer_string.empty()) {
       data.device.manufacturer = manufacturer_string;
@@ -219,10 +219,8 @@ bool CyberPowerProtocol::read_data(UpsData &data) {
       ESP_LOGW(CP_TAG, "Failed to read USB Manufacturer descriptor: %s, leaving unset", esp_err_to_name(mfr_ret));
     }
     
-    // Read model from USB Product string descriptor (index 1)
-    // NUT shows: Product: "CP1500EPFCLCD"
     std::string product_string;
-    esp_err_t prod_ret = parent_->usb_get_string_descriptor(1, product_string);
+    esp_err_t prod_ret = parent_->usb_get_string_descriptor(string_indices.product, product_string);
     
     if (prod_ret == ESP_OK && !product_string.empty()) {
       data.device.model = product_string;
@@ -230,6 +228,13 @@ bool CyberPowerProtocol::read_data(UpsData &data) {
     } else {
       data.device.model.clear();  // Set to unset state instead of hardcoded fallback
       ESP_LOGW(CP_TAG, "Failed to read USB Product descriptor: %s, leaving model unset", esp_err_to_name(prod_ret));
+    }
+
+    if (data.device.serial_number.empty() && string_indices.serial != 0) {
+      esp_err_t serial_ret = parent_->usb_get_string_descriptor(string_indices.serial, data.device.serial_number);
+      if (serial_ret != ESP_OK) {
+        ESP_LOGW(CP_TAG, "Failed to read USB serial descriptor: %s", esp_err_to_name(serial_ret));
+      }
     }
     
     // Read missing dynamic values identified from NUT analysis
@@ -555,7 +560,8 @@ void CyberPowerProtocol::parse_delay_shutdown_report(const HidReport &report, Up
     ESP_LOGD(CP_TAG, "UPS delay shutdown: %d seconds (default, raw: 0xFFFF)", defaults::CYBERPOWER_SHUTDOWN_DELAY_SEC);
   } else {
     int16_t delay_raw = static_cast<int16_t>(delay_raw_unsigned);
-    data.config.delay_shutdown = delay_raw;
+    int32_t delay_value = delay_raw < 0 ? -static_cast<int32_t>(delay_raw) : delay_raw;
+    data.config.delay_shutdown = delay_value <= 7200 ? static_cast<int16_t>(delay_value) : -1;
     ESP_LOGD(CP_TAG, "UPS delay shutdown: %d seconds", data.config.delay_shutdown);
   }
 }
@@ -575,9 +581,13 @@ void CyberPowerProtocol::parse_delay_start_report(const HidReport &report, UpsDa
     ESP_LOGD(CP_TAG, "UPS delay start: %d seconds (default, raw: 0xFFFF)", defaults::CYBERPOWER_STARTUP_DELAY_SEC);
   } else {
     int16_t delay_raw = static_cast<int16_t>(delay_raw_unsigned);
-    data.config.delay_start = delay_raw;
+    int32_t delay_value = delay_raw < 0 ? -static_cast<int32_t>(delay_raw) : delay_raw;
+    data.config.delay_start = delay_value <= 7200 ? static_cast<int16_t>(delay_value) : -1;
     ESP_LOGD(CP_TAG, "UPS delay start: %d seconds", data.config.delay_start);
   }
+
+  // CyberPower has no separate reboot delay report; reboot uses the start delay.
+  data.config.delay_reboot = data.config.delay_start;
 }
 
 void CyberPowerProtocol::parse_realpower_nominal_report(const HidReport &report, UpsData &data) {
@@ -669,9 +679,13 @@ void CyberPowerProtocol::parse_firmware_version_report(const HidReport &report, 
   // DYNAMIC FIRMWARE VERSION: Primary method - USB string descriptor
   // NUT debug shows: Report 0x1b, Value: 5 (CPSFirmwareVersion - string descriptor index)
   uint8_t string_index = report.data[1];
+  const auto string_indices = parent_->get_string_descriptor_indices();
+  const auto is_identity_index = [&string_indices](uint8_t index) {
+    return index == string_indices.manufacturer || index == string_indices.product || index == string_indices.serial;
+  };
   
   // Validate string index is reasonable (CyberPower typically uses indices 1-10)
-  if (string_index > 0 && string_index <= 15) {
+  if (string_index > 0 && string_index <= 15 && !is_identity_index(string_index)) {
     ESP_LOGD(CP_TAG, "Reading CyberPower firmware from USB string descriptor index: %d", string_index);
     
     std::string actual_firmware;
@@ -693,7 +707,7 @@ void CyberPowerProtocol::parse_firmware_version_report(const HidReport &report, 
                string_index, esp_err_to_name(fw_ret));
     }
   } else {
-    ESP_LOGD(CP_TAG, "Invalid string index %d for firmware, trying direct HID parsing", string_index);
+    ESP_LOGD(CP_TAG, "Cannot use string index %d for firmware, trying direct HID parsing", string_index);
   }
   
   // FALLBACK 1: Try to parse firmware from raw HID report data
@@ -715,7 +729,7 @@ void CyberPowerProtocol::parse_firmware_version_report(const HidReport &report, 
   // Some models may use different indices for firmware
   const uint8_t common_fw_indices[] = {4, 5, 6}; // Common firmware string indices
   for (uint8_t idx : common_fw_indices) {
-    if (idx == string_index) continue; // Already tried this one
+    if (idx == string_index || is_identity_index(idx)) continue;
     
     ESP_LOGD(CP_TAG, "Trying alternative firmware string descriptor index: %d", idx);
     std::string fw_attempt;
@@ -766,6 +780,7 @@ void CyberPowerProtocol::parse_overload_report(const HidReport &report, UpsData 
   // Offset 1 means it's in the second byte of the report
   uint8_t overload_byte = report.data[1];
   bool overload = (overload_byte & 0x01) != 0;  // Check bit 0 (Offset 1 in NUT = bit 0)
+  data.power.overload = overload;
   
   if (overload) {
     data.power.status += " - Overload";
@@ -845,8 +860,9 @@ void CyberPowerProtocol::read_missing_dynamic_values(UpsData &data) {
     }
   }
   
-  // 5. Set static/derived values based on NUT behavior  
-  data.test.ups_test_result = test::RESULT_NO_TEST;  // Default test result
+  if (data.test.ups_test_result.empty()) {
+    data.test.ups_test_result = test::RESULT_NO_TEST;
+  }
   
   // NOTE: battery_status is now properly set based on charging state in parse_present_status_report
   
@@ -1262,7 +1278,7 @@ float CyberPowerProtocol::parse_frequency_from_report(const HidReport &report) {
 }  // namespace ups_hid
 }  // namespace esphome
 
-// Protocol Factory Self-Registration
+// Protocol Factory Registration
 #include "protocol_factory.h"
 
 namespace esphome {
@@ -1285,7 +1301,7 @@ void CyberPowerProtocol::parse_manufacturing_date_report(const HidReport &report
       uint8_t byte2 = (date_raw >> 8) & 0xFF;
       
       // Try MMYY format (month/year)
-      if (byte1 >= 1 && byte1 <= 12 && byte2 >= 0 && byte2 <= 99) {
+      if (byte1 >= 1 && byte1 <= 12 && byte2 <= 99) {
         int year = 2000 + byte2; // Assume 2000s
         int month = byte1;
         char date_str[16];
@@ -1298,7 +1314,7 @@ void CyberPowerProtocol::parse_manufacturing_date_report(const HidReport &report
       }
       
       // Try YYMM format (year/month) 
-      if (byte2 >= 1 && byte2 <= 12 && byte1 >= 0 && byte1 <= 99) {
+      if (byte2 >= 1 && byte2 <= 12 && byte1 <= 99) {
         int year = 2000 + byte1; // Assume 2000s
         int month = byte2;
         char date_str[16];
