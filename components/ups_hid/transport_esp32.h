@@ -16,6 +16,12 @@
 namespace esphome {
 namespace ups_hid {
 
+enum class UsbControlTransferState : uint8_t {
+    IDLE,
+    IN_FLIGHT,
+    TIMED_OUT,
+};
+
 /**
  * ESP32 USB Transport Implementation
  * 
