@@ -134,6 +134,7 @@ SENSOR_TYPES = {
 
 
 CONFIG_SCHEMA = cv.typed_schema(
+    {
         sensor_type: sensor.sensor_schema(
             UpsHidSensor,
             unit_of_measurement=defaults.get("unit", cv.UNDEFINED),
@@ -156,4 +157,3 @@ async def to_code(config):
     sensor_type = config[CONF_TYPE]
     cg.add(var.set_sensor_type(sensor_type))
     cg.add(parent.register_sensor(var, sensor_type))
-    
