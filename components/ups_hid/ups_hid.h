@@ -161,6 +161,7 @@ namespace esphome
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
       
       // Fast polling for timer countdown
+      bool fast_polling_mode_{false};
       bool delay_refresh_requested_{false};
       uint32_t last_timer_poll_{0};
       static constexpr uint32_t FAST_POLL_INTERVAL_MS = 2000;  // 2 seconds during countdown
