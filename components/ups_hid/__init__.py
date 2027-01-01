@@ -2,6 +2,7 @@
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
+from esphome.components.esp32 import include_builtin_idf_component
 from esphome.const import (
     CONF_ID,
     CONF_UPDATE_INTERVAL,
@@ -134,6 +135,7 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    include_builtin_idf_component("usb")
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 
