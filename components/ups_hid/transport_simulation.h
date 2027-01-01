@@ -25,7 +25,8 @@ public:
     bool is_connected() const override;
     uint16_t get_vendor_id() const override;
     uint16_t get_product_id() const override;
-    
+    UsbStringDescriptorIndices get_string_descriptor_indices() const override;
+
     esp_err_t hid_get_report(uint8_t report_type, uint8_t report_id, 
                            uint8_t* data, size_t* data_len, 
                            uint32_t timeout_ms = 1000) override;
