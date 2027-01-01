@@ -90,6 +90,7 @@ namespace battery_status {
     static constexpr const char* CRITICAL = "Critical";
     static constexpr const char* NOT_PRESENT = "Not Present";
     static constexpr const char* FAULT = "Fault";
+    static constexpr const char* OVERLOAD = "overload";
     static constexpr const char* UNKNOWN = "Unknown";
     
     // Battery status suffixes (append to base status)
