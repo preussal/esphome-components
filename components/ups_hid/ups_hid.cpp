@@ -12,8 +12,13 @@
 #include "protocol_generic.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#ifdef USE_NUMBER
+#include "control_number.h"
+#endif
+#include <cinttypes>
 #include <functional>
 #include <cmath>
+#include <utility>
 
 namespace esphome {
 namespace ups_hid {
@@ -31,6 +36,10 @@ void UpsHidComponent::setup() {
   ESP_LOGCONFIG(TAG, log_messages::SETUP_COMPLETE);
 }
 
+void UpsHidComponent::loop() {
+  check_and_update_timers();
+}
+
 void UpsHidComponent::update() {
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
@@ -45,6 +54,9 @@ void UpsHidComponent::update() {
       ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
       consecutive_failures_ = 0;
     } else {
+      if (!transport_->is_connected()) {
+        return;
+      }
       consecutive_failures_++;
       ESP_LOGW(TAG, log_messages::DETECTION_FAILED, consecutive_failures_);
       
@@ -57,7 +69,11 @@ void UpsHidComponent::update() {
   }
   
   // Normal data reading with active protocol
-  if (read_ups_data()) {
+  bool read_success = read_ups_data();
+  if (!transport_->is_connected()) {
+    return;
+  }
+  if (read_success) {
     update_sensors();
     consecutive_failures_ = 0;
     last_successful_read_ = millis();
@@ -85,10 +101,10 @@ void UpsHidComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "  USB Product ID: 0x%04X", transport_->get_product_id());
   }
   
-  ESP_LOGCONFIG(TAG, "  Protocol Timeout: %u ms", protocol_timeout_ms_);
+  ESP_LOGCONFIG(TAG, "  Protocol Timeout: %" PRIu32 " ms", protocol_timeout_ms_);
   ESP_LOGCONFIG(TAG, "  Protocol Selection: %s", protocol_selection_.c_str());
-  ESP_LOGCONFIG(TAG, "  Update Interval: %u ms", get_update_interval());
-
+  ESP_LOGCONFIG(TAG, "  Update Interval: %" PRIu32 " ms", get_update_interval());
+ 
   if (transport_ && transport_->is_connected()) {
     ESP_LOGCONFIG(TAG, "  Status: %s", status::CONNECTED);
     if (active_protocol_) {
@@ -132,8 +148,13 @@ esp_err_t UpsHidComponent::hid_set_report(uint8_t report_type, uint8_t report_id
 }
 
 esp_err_t UpsHidComponent::get_string_descriptor(uint8_t string_index, std::string& result) {
+  result.clear();
   if (!transport_) {
     return ESP_ERR_INVALID_STATE;
+  }
+  if (string_index == 0) {
+    ESP_LOGD(TAG, "USB device does not provide this string descriptor");
+    return ESP_ERR_NOT_FOUND;
   }
   return transport_->get_string_descriptor(string_index, result);
 }
@@ -148,6 +169,10 @@ uint16_t UpsHidComponent::get_vendor_id() const {
 
 uint16_t UpsHidComponent::get_product_id() const {
   return transport_ ? transport_->get_product_id() : defaults::AUTO_DETECT_PRODUCT_ID;
+}
+
+UsbStringDescriptorIndices UpsHidComponent::get_string_descriptor_indices() const {
+  return transport_ ? transport_->get_string_descriptor_indices() : UsbStringDescriptorIndices{};
 }
 
 // Core implementation methods
@@ -234,17 +259,13 @@ bool UpsHidComponent::read_ups_data() {
   
   std::lock_guard<std::mutex> lock(data_mutex_);
   
-  // Preserve the detected protocol before reset
-  DeviceInfo::DetectedProtocol current_protocol = ups_data_.device.detected_protocol;
-  
-  // Reset data before reading
-  ups_data_.reset();
-  
-  // Restore the detected protocol after reset
-  ups_data_.device.detected_protocol = current_protocol;
-  
-  // Read data through protocol
-  bool success = active_protocol_->read_data(ups_data_);
+  UpsData next_data;
+  next_data.device.detected_protocol = ups_data_.device.detected_protocol;
+  bool success = active_protocol_->read_data(next_data);
+  if (!transport_->is_connected()) {
+    return false;
+  }
+  ups_data_ = std::move(next_data);
   
   if (success) {
     ESP_LOGV(TAG, "Successfully read UPS data");
@@ -258,26 +279,26 @@ bool UpsHidComponent::read_ups_data() {
 void UpsHidComponent::update_sensors() {
   std::lock_guard<std::mutex> lock(data_mutex_);
   
-  // Check if any sensors are registered - if not, skip sensor updates
-  size_t total_sensors = 0;
+  // Skip entity updates when the component is only used as a data provider.
+  size_t total_entities = 0;
 #ifdef USE_SENSOR
-  total_sensors += sensors_.size();
+  total_entities += sensors_.size();
 #endif
 #ifdef USE_BINARY_SENSOR
-  total_sensors += binary_sensors_.size();
+  total_entities += binary_sensors_.size();
 #endif
 #ifdef USE_TEXT_SENSOR
-  total_sensors += text_sensors_.size();
+  total_entities += text_sensors_.size();
 #endif
   
-  if (total_sensors == 0) {
+  if (total_entities == 0) {
     // Data provider mode - no sensor entities, just providing data for direct access
     ESP_LOGVV(TAG, "Data provider mode: no sensors registered, data available via direct access methods");
     return;
   }
   
-  ESP_LOGVV(TAG, "Updating %zu registered sensor entities", total_sensors);
-  
+  ESP_LOGVV(TAG, "Updating %zu registered entities", total_entities);
+
   // Update all registered sensors with current data
 #ifdef USE_SENSOR  
   for (auto& sensor_pair : sensors_) {
@@ -341,12 +362,18 @@ void UpsHidComponent::update_sensors() {
     
     bool state = false;
     
-    if (type == binary_sensor_type::ONLINE && ups_data_.power.input_voltage_valid()) {
-      state = true;
-    } else if (type == binary_sensor_type::ON_BATTERY && ups_data_.power.input_voltage_valid()) {
-      state = false; // Opposite of online
+    if (type == binary_sensor_type::ONLINE) {
+      state = ups_data_.is_online();
+    } else if (type == binary_sensor_type::ON_BATTERY) {
+      state = !ups_data_.is_online();
     } else if (type == binary_sensor_type::LOW_BATTERY) {
       state = ups_data_.battery.is_low();
+    } else if (type == binary_sensor_type::CHARGING) {
+      state = ups_data_.is_charging();
+    } else if (type == binary_sensor_type::OVERLOAD) {
+      state = ups_data_.power.is_overloaded();
+    } else if (type == binary_sensor_type::FAULT) {
+      state = ups_data_.has_fault();
     }
     
     sensor->publish_state(state);
@@ -398,15 +425,28 @@ void UpsHidComponent::update_sensors() {
 #endif
   
   // Update delay number components
+#ifdef USE_NUMBER
   for (auto* delay_number : delay_numbers_) {
     if (delay_number != nullptr) {
-      // Determine which delay value to use based on the delay type
-      // This will be handled by the number component itself
-      // We just need to trigger an update with the current config values
-      // The number component will query the appropriate value
+      int16_t value = -1;
+      switch (delay_number->get_delay_type()) {
+        case DELAY_SHUTDOWN:
+          value = ups_data_.config.delay_shutdown;
+          break;
+        case DELAY_START:
+          value = ups_data_.config.delay_start;
+          break;
+        case DELAY_REBOOT:
+          value = ups_data_.config.delay_reboot;
+          break;
+      }
+      if (value >= 0) {
+        delay_number->update_value(value);
+      }
     }
   }
-  
+#endif
+ 
   // Log sensor counts (conditional on platform availability)
 #ifdef USE_SENSOR
   size_t sensor_count = sensors_.size();
@@ -586,8 +626,8 @@ bool UpsHidComponent::should_log_error(ErrorRateLimit& limiter) {
 
 void UpsHidComponent::log_suppressed_errors(ErrorRateLimit& limiter) {
   if (limiter.suppressed_count > 0) {
-    ESP_LOGW(TAG, "Suppressed %u similar errors in the last %u ms", 
-             limiter.suppressed_count, ErrorRateLimit::RATE_LIMIT_MS);
+    ESP_LOGW(TAG, "Suppressed %" PRIu32 " similar errors in the last %" PRIu32 " ms", 
+    limiter.suppressed_count, ErrorRateLimit::RATE_LIMIT_MS);
     limiter.suppressed_count = 0;
   }
 }
@@ -613,7 +653,10 @@ void UpsHidComponent::check_and_update_timers() {
   // Check if we need to poll timers
   bool should_poll_timers = false;
   
-  if (fast_polling_mode_) {
+  if (delay_refresh_requested_) {
+    should_poll_timers = true;
+    delay_refresh_requested_ = false;
+  } else if (fast_polling_mode_) {
     // In fast polling mode, check every 2 seconds
     if (now - last_timer_poll_ >= FAST_POLL_INTERVAL_MS) {
       should_poll_timers = true;
@@ -629,11 +672,13 @@ void UpsHidComponent::check_and_update_timers() {
     last_timer_poll_ = now;
     
     // Try to read timer data
-    UpsData timer_data = ups_data_;  // Copy current data
+    UpsData timer_data = get_ups_data();
     if (active_protocol_->read_timer_data(timer_data)) {
-      // Update only timer-related fields
       {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        ups_data_.config.delay_shutdown = timer_data.config.delay_shutdown;
+        ups_data_.config.delay_start = timer_data.config.delay_start;
+        ups_data_.config.delay_reboot = timer_data.config.delay_reboot;
         ups_data_.test.timer_shutdown = timer_data.test.timer_shutdown;
         ups_data_.test.timer_start = timer_data.test.timer_start;
         ups_data_.test.timer_reboot = timer_data.test.timer_reboot;
@@ -672,14 +717,12 @@ void UpsHidComponent::set_fast_polling_mode(bool enable) {
 // Convenient state getters for lambda expressions (no sensor entities required)
 bool UpsHidComponent::is_online() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // UPS is online when input voltage is valid (same logic as binary sensor update)
-  return ups_data_.power.input_voltage_valid();
+  return ups_data_.is_online();
 }
 
 bool UpsHidComponent::is_on_battery() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // UPS is on battery when NOT online (opposite of online state)
-  return !ups_data_.power.input_voltage_valid();
+  return !ups_data_.is_online();
 }
 
 bool UpsHidComponent::is_low_battery() const {
@@ -690,18 +733,12 @@ bool UpsHidComponent::is_low_battery() const {
 
 bool UpsHidComponent::is_charging() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Charging when online AND battery level is not 100%
-  return ups_data_.power.input_voltage_valid() && 
-         ups_data_.battery.is_valid() && 
-         !std::isnan(ups_data_.battery.level) && 
-         ups_data_.battery.level < 100.0f;
+  return ups_data_.is_charging();
 }
 
 bool UpsHidComponent::has_fault() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Check for various fault conditions based on available data
-  return ups_data_.power.is_input_out_of_range() || 
-         (!ups_data_.power.is_valid() && !ups_data_.battery.is_valid());
+  return ups_data_.has_fault();
 }
 
 bool UpsHidComponent::is_overloaded() const {
