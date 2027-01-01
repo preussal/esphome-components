@@ -8,6 +8,11 @@
 namespace esphome {
 namespace ups_hid {
 
+// Defined by the registration macros in protocol_*.cpp
+void register_apc_hid_protocol();
+void register_cyberpower_hid_protocol();
+void register_generic_hid_protocol();
+
 static const char *const FACTORY_TAG = "ups_hid.factory";
 
 // Static registry implementations
